@@ -2518,6 +2518,8 @@ setInterval(()=>{
     }).catch(()=> actualizarIndicadorSync('local'));
     return;
   }
+  // si quedaron cambios sin confirmar en la nube (se cortó internet, falló una subida), se reintenta
+  if(!ES_VENTANA_TV && firestoreDatosCargados && hayCambiosSinSubir()) subirEstadoAFirestore();
   firestoreDb.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID).get({source:'server'}).then(snap=>{
     firestoreUltimaRecepcion = Date.now();
     actualizarIndicadorSync('online');
@@ -2619,6 +2621,13 @@ let renderHoyPendienteTrasModal = false;
 function aplicarEstadoRemoto(data){
   try{
     const eraPrimerDato = !firestoreDatosCargados;
+    // lo que hay en memoria (o en el caché local, si es la primera vez) puede tener cambios
+    // que todavía no llegaron a la nube: se guarda para fusionarlo en vez de tirarlo
+    let pendienteLocal = null;
+    if(hayCambiosSinSubir()){
+      pendienteLocal = state;
+      if(eraPrimerDato){ try{ const raw = localStorage.getItem(LS_KEY); if(raw) pendienteLocal = JSON.parse(raw); }catch(e){} }
+    }
     firestoreDatosCargados = true;
     // estado nuevo: viene como campos estructurados directos en el documento,
     // no como un string único — armamos el objeto state a partir de esos campos.
@@ -2658,7 +2667,10 @@ function aplicarEstadoRemoto(data){
     migrarPermisosUsuarios(state);
     migrarHistoricoPulmones(state);
     avLimpiarHistoricoPromediado();
+    let fusionado = false;
+    if(pendienteLocal){ try{ fusionado = fusionarPendienteLocal(pendienteLocal, state); }catch(e){ console.error('Error fusionando cambios locales pendientes', e); } }
     try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){ console.error('No se pudo guardar el caché local (localStorage lleno)', e); }
+    if(fusionado && !ES_VENTANA_TV){ window.avOmitirChequeoDias = false; setTimeout(()=>subirEstadoAFirestore(), 50); }
     // si la pantalla de login sigue visible (todavía no entró nadie), destrabamos
     // el cartel de "Sincronizando…" y mostramos la lista ya con los datos al día
     if(document.getElementById('loginScreen').style.display !== 'none'){
@@ -2804,6 +2816,7 @@ function subirEstadoAFirestore(){
         _instanceId: INSTANCE_ID,
         _ts: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true }).then(()=>{
+        try{ localStorage.removeItem('lfda_cambios_sin_subir'); }catch(e){}
         actualizarIndicadorSync('online');
         window.avGuardadosPendientes = Math.max((window.avGuardadosPendientes||1)-1, 0);
       }).catch(e=>{
@@ -2845,7 +2858,9 @@ function avActualizarCartelSync(estado){
   if(!dot || !lbl) return;
   const tsDatos = window._lfdaUltTs ? new Date(window._lfdaUltTs).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : null;
   const hh = firestoreUltimaRecepcion ? new Date(firestoreUltimaRecepcion).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'}) : null;
-  if(estado==='online'){
+  if(estado==='online' && hayCambiosSinSubir() && !ES_VENTANA_TV){
+    dot.className = 'sync-dot'; dot.style.background='#e8a33d'; lbl.style.color='#e8a33d'; lbl.textContent = 'Subiendo cambios a la nube…';
+  } else if(estado==='online'){
     dot.className = 'sync-dot on'; dot.style.background=''; lbl.style.color=''; lbl.textContent = 'En vivo' + (hh ? ' · actualizado '+hh : '') + (tsDatos ? ' · datos guardados '+tsDatos : '');
   } else if(estado==='conectando'){
     dot.className = 'sync-dot'; dot.style.background='#e8a33d'; lbl.style.color='#e8a33d'; lbl.textContent = 'Conectando…';
@@ -3491,7 +3506,44 @@ function saveState(){
     }
   }
   guardarRespaldoLocal();
+  // marca persistente: "hay cambios hechos acá que todavía no se confirmaron en la nube".
+  // Se borra recién cuando Firestore confirma la escritura. Si otra ventana (o esta misma
+  // después de recargar) recibe datos más viejos de la nube, usa esta marca para NO tirar
+  // lo que todavía no se había subido.
+  if(!ES_VENTANA_TV){ try{ localStorage.setItem('lfda_cambios_sin_subir', String(Date.now())); }catch(e){} }
   subirEstadoAFirestore();
+}
+function hayCambiosSinSubir(){ try{ return !!localStorage.getItem('lfda_cambios_sin_subir'); }catch(e){ return false; } }
+
+// junta lo que quedó sin subir en la copia local con lo que trajo la nube, sin pisar nada de la nube:
+// días confirmados, pulmones y cola productiva que la nube no tiene se agregan; el día en curso se
+// queda con el resultado más nuevo.
+function fusionarPendienteLocal(local, destino){
+  if(!local) return false;
+  let huboCambio = false;
+  const agregarFaltantes = (orig, dest)=>{
+    Object.keys(orig||{}).forEach(f=>{ if(dest[f]===undefined){ dest[f] = orig[f]; huboCambio = true; } });
+  };
+  destino.dias = destino.dias || {}; agregarFaltantes(local.dias, destino.dias);
+  destino.pulmones = destino.pulmones || {};
+  Object.keys(local.pulmones||{}).forEach(f=>{
+    if(!destino.pulmones[f] || Object.keys(destino.pulmones[f]).length===0){
+      if(local.pulmones[f] && Object.keys(local.pulmones[f]).length){ destino.pulmones[f] = local.pulmones[f]; huboCambio = true; }
+    }
+  });
+  if(local.colaProductiva && local.colaProductiva.dias){
+    destino.colaProductiva = destino.colaProductiva || {dias:{}};
+    destino.colaProductiva.dias = destino.colaProductiva.dias || {};
+    agregarFaltantes(local.colaProductiva.dias, destino.colaProductiva.dias);
+  }
+  const la = local.actual, ra = destino.actual;
+  if(la && (!ra || la.fecha > ra.fecha ||
+     (la.fecha===ra.fecha && la.resultado && (!ra.resultado || (la._resultadoTs||0) > (ra._resultadoTs||0))) ||
+     (la.fecha===ra.fecha && la.inicio && !ra.inicio) ||
+     (la.fecha===ra.fecha && la.fin && !ra.fin))){
+    destino.actual = la; huboCambio = true;
+  }
+  return huboCambio;
 }
 
 // guarda una copia con marca de tiempo en una clave separada que NUNCA se sobrescribe
