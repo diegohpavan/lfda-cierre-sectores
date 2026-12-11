@@ -1547,8 +1547,8 @@ body.tema-claro #view-avance .btn.icon{border-radius:50%; width:38px; height:38p
             <div class="eyebrow">LFDA · Producción</div>
             <h1>Avance por Sector</h1>
             <div class="sub">
-              <span class="sync-dot on" id="avSyncDot"></span>
-              <span id="avSyncLabel">En vivo</span>
+              <span class="sync-dot" id="avSyncDot" style="background:#e8a33d;"></span>
+              <span id="avSyncLabel" style="color:#e8a33d;">Conectando…</span>
               <div class="month-nav">
                 <button id="avMesPrev">‹</button>
                 <span class="lbl" id="avMesLabel">—</span>
@@ -2447,6 +2447,10 @@ const firebaseConfig = {
 
 const FIRESTORE_COLLECTION = 'lfda_cierre_sectores';
 const FIRESTORE_DOC_ID = 'estado_principal';
+// ventana TV (?tv=1 / ?tv=directorio): es SOLO para mirar. Nunca escribe en la nube, porque
+// al abrir arranca con el caché viejo de esa PC y una escritura de arranque podía pisar
+// los datos nuevos que recién se habían cargado desde otra ventana.
+const ES_VENTANA_TV = (function(){ try{ const t = new URLSearchParams(location.search).get('tv'); return t==='1' || t==='directorio'; }catch(e){ return false; } })();
 const INSTANCE_ID = 'inst_' + Date.now() + '_' + Math.random().toString(36).slice(2,8);
 // colección APARTE para las reservas de Comercial -- a propósito no van adentro del
 // documento único de arriba (ese ya es grande y lo tocan varias PCs de planta a la vez;
@@ -2503,15 +2507,41 @@ function inicializarFirebase(){
   }
 }
 
+// red de seguridad: si el "oyente en vivo" se cae sin avisar (PC dormida, Wi-Fi, login que
+// falló), cada 60 s se reintenta el login y se pide el dato directo al servidor.
+setInterval(()=>{
+  if(!firestoreDb) return;
+  if(!firebaseAuthListo){
+    firebase.auth().signInAnonymously().then(()=>{
+      firebaseAuthListo = true;
+      escucharCambiosFirestore(); escucharReservasComerciales();
+    }).catch(()=> actualizarIndicadorSync('local'));
+    return;
+  }
+  firestoreDb.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID).get({source:'server'}).then(snap=>{
+    firestoreUltimaRecepcion = Date.now();
+    actualizarIndicadorSync('online');
+    if(!snap.exists) return;
+    const data = snap.data();
+    const ts = data._ts && data._ts.toMillis ? data._ts.toMillis() : 0;
+    if(data._instanceId === INSTANCE_ID) return;
+    if(ts && ts !== window._lfdaUltTs){ window._lfdaUltTs = ts; aplicarEstadoRemoto(data); }
+  }).catch(()=> actualizarIndicadorSync('local'));
+}, 60000);
+
 function escucharCambiosFirestore(){
   if(!firestoreDb || firestoreListenerActivo) return;
   firestoreListenerActivo = true;
   firestoreDb.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID)
     .onSnapshot(
       (doc)=>{
-        actualizarIndicadorSync('online');
+        const desdeCache = !!(doc.metadata && doc.metadata.fromCache);
+        if(!desdeCache) firestoreUltimaRecepcion = Date.now();
+        actualizarIndicadorSync(desdeCache ? 'local' : 'online');
+        try{ if(doc.exists && doc.data()._ts && doc.data()._ts.toMillis) window._lfdaUltTs = doc.data()._ts.toMillis(); }catch(e){}
         if(!doc.exists){
           // primera vez: subimos el estado local actual como base compartida
+          window._lfdaNubeSinDocumento = true;
           subirEstadoAFirestore();
           return;
         }
@@ -2588,6 +2618,7 @@ let renderHoyPendienteTrasModal = false;
 
 function aplicarEstadoRemoto(data){
   try{
+    const eraPrimerDato = !firestoreDatosCargados;
     firestoreDatosCargados = true;
     // estado nuevo: viene como campos estructurados directos en el documento,
     // no como un string único — armamos el objeto state a partir de esos campos.
@@ -2650,6 +2681,10 @@ function aplicarEstadoRemoto(data){
     if(document.getElementById('view-detalle').classList.contains('active')) renderDetalle();
     if(document.getElementById('view-avance').classList.contains('active')) renderAvance();
     toast('Datos actualizados desde otra PC');
+    if(eraPrimerDato && firestoreSubidaPendiente && !ES_VENTANA_TV){
+      firestoreSubidaPendiente = false;
+      subirEstadoAFirestore(); // ahora sí, sobre el dato real y no sobre el caché viejo
+    }
   }catch(e){
     console.error('Error aplicando estado remoto', e);
   }
@@ -2657,6 +2692,13 @@ function aplicarEstadoRemoto(data){
 
 function subirEstadoAFirestore(){
   if(!firestoreDb) return;
+  if(ES_VENTANA_TV) return; // la TV nunca escribe
+  if(!firestoreDatosCargados && !window._lfdaNubeSinDocumento){
+    // todavía no llegó el dato real de la nube en esta sesión: lo que hay en memoria es
+    // el caché local (posiblemente viejo). Se posterga; apenas llegue el dato real se reintenta.
+    firestoreSubidaPendiente = true;
+    return;
+  }
   if(!firebaseAuthListo){
     // todavía no terminó el login anónimo — lo reintentamos en cuanto esté listo
     firestoreSubidaPendiente = true;
@@ -2725,6 +2767,17 @@ function subirEstadoAFirestore(){
         return;
       }
 
+      // protección del día en curso: si la nube ya tiene un resultado del MISMO día más nuevo
+      // (o que acá no existe), se adopta ese en vez de pisarlo con una copia vieja.
+      try{
+        const ra = dataRemota && dataRemota.actual, la = state.actual;
+        if(ra && la && ra.fecha===la.fecha && ra.resultado &&
+           (!la.resultado || (ra._resultadoTs||0) > (la._resultadoTs||0))){
+          state.actual = ra;
+          try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){}
+        }
+      }catch(e){ console.warn('No se pudo comparar el día en curso con la nube', e); }
+
       firestoreUltimoGuardadoLocal = Date.now();
       firestoreDb.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID).set({
         objetivoMinDefault: state.objetivoMinDefault,
@@ -2784,6 +2837,27 @@ function actualizarIndicadorSync(estado){
   el.textContent = m.txt;
   el.style.color = m.color;
 }
+// el cartel de Avance por Sector antes decía "En vivo" siempre, aunque no hubiera conexión
+// con la nube y se estuvieran mostrando datos viejos guardados en la PC. Ahora refleja el estado real.
+let firestoreUltimaRecepcion = 0;
+function avActualizarCartelSync(estado){
+  const dot = document.getElementById('avSyncDot'), lbl = document.getElementById('avSyncLabel');
+  if(!dot || !lbl) return;
+  const tsDatos = window._lfdaUltTs ? new Date(window._lfdaUltTs).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : null;
+  const hh = firestoreUltimaRecepcion ? new Date(firestoreUltimaRecepcion).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'}) : null;
+  if(estado==='online'){
+    dot.className = 'sync-dot on'; dot.style.background=''; lbl.style.color=''; lbl.textContent = 'En vivo' + (hh ? ' · actualizado '+hh : '') + (tsDatos ? ' · datos guardados '+tsDatos : '');
+  } else if(estado==='conectando'){
+    dot.className = 'sync-dot'; dot.style.background='#e8a33d'; lbl.style.color='#e8a33d'; lbl.textContent = 'Conectando…';
+  } else {
+    dot.className = 'sync-dot'; dot.style.background='#ef4444'; lbl.style.color='#ef4444';
+    lbl.textContent = 'SIN CONEXIÓN · datos guardados en esta PC (pueden ser viejos)';
+  }
+}
+(function(){
+  const orig = actualizarIndicadorSync;
+  actualizarIndicadorSync = function(estado){ orig(estado); try{ avActualizarCartelSync(estado); }catch(e){} };
+})();
 </script>
 
 <script>
