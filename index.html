@@ -2075,6 +2075,10 @@ body.tema-claro #view-avance .btn.icon{border-radius:50%; width:38px; height:38p
           <label>Nueva fecha</label>
           <input type="date" id="feriadoNuevaFecha">
         </div>
+        <div class="field" style="margin-bottom:0;">
+          <label>Hasta (opcional, para vacaciones)</label>
+          <input type="date" id="feriadoNuevaHasta">
+        </div>
         <div class="field" style="flex:1;min-width:200px;margin-bottom:0;">
           <label>Motivo (opcional)</label>
           <input type="text" id="feriadoNuevoMotivo" placeholder="Ej: Día de la Independencia">
@@ -2231,6 +2235,13 @@ body.tema-claro #view-avance .btn.icon{border-radius:50%; width:38px; height:38p
         <span class="hint">Genera y descarga un respaldo con los datos de este momento, sin esperar a la próxima copia automática.</span>
       </div>
       <div id="listaRespaldosLocales"></div>
+      <div style="border-top:1px solid var(--line);margin:14px 0;"></div>
+      <div class="hint" style="margin-bottom:8px;"><b>Registro de sincronización</b> — anota qué subió y qué bajó de la nube en esta PC. Si los datos se vuelven a ir para atrás, copiá este registro y mandáselo a quien te ayuda con la app.</div>
+      <div class="row" style="margin-bottom:10px;gap:8px;">
+        <button class="btn btn-ghost btn-sm" id="btnVerLogSync">Ver registro</button>
+        <button class="btn btn-ghost btn-sm" id="btnCopiarLogSync">Copiar registro</button>
+      </div>
+      <pre id="logSyncVista" style="display:none;max-height:260px;overflow:auto;font-size:11px;white-space:pre-wrap;background:var(--bg-2,#111);padding:8px;border-radius:6px;"></pre>
       <div style="border-top:1px solid var(--line);margin:14px 0;"></div>
       <input type="file" id="inputCargarUnificado" accept="application/json" style="display:none;">
       <button class="btn btn-primary btn-sm" id="btnCargarUnificado">Cargar JSON</button>
@@ -2451,6 +2462,20 @@ const FIRESTORE_DOC_ID = 'estado_principal';
 // al abrir arranca con el caché viejo de esa PC y una escritura de arranque podía pisar
 // los datos nuevos que recién se habían cargado desde otra ventana.
 const ES_VENTANA_TV = (function(){ try{ const t = new URLSearchParams(location.search).get('tv'); return t==='1' || t==='directorio'; }catch(e){ return false; } })();
+function lfdaLog(ev, extra){
+  try{
+    const raw = localStorage.getItem('lfda_log_sync'); const l = raw ? JSON.parse(raw) : [];
+    l.push(Object.assign({hora:new Date().toLocaleTimeString('es-AR'), ventana:INSTANCE_ID.slice(-5), tv:ES_VENTANA_TV?1:0, ev}, extra||{}));
+    while(l.length>100) l.shift();
+    localStorage.setItem('lfda_log_sync', JSON.stringify(l));
+  }catch(e){}
+}
+function lfdaResumen(st){
+  try{
+    const dk = Object.keys((st&&st.dias)||{}).sort(); const a = (st&&st.actual)||{};
+    return {dias:dk.length, ultDia:dk[dk.length-1]||null, actual:a.fecha||null, ini:!!a.inicio, fin:!!a.fin, res:!!a.resultado};
+  }catch(e){ return {}; }
+}
 const INSTANCE_ID = 'inst_' + Date.now() + '_' + Math.random().toString(36).slice(2,8);
 // colección APARTE para las reservas de Comercial -- a propósito no van adentro del
 // documento único de arriba (ese ya es grande y lo tocan varias PCs de planta a la vez;
@@ -2538,6 +2563,7 @@ function escucharCambiosFirestore(){
     .onSnapshot(
       (doc)=>{
         const desdeCache = !!(doc.metadata && doc.metadata.fromCache);
+        try{ lfdaLog('nube-envia', Object.assign({cache:desdeCache, eco:(doc.data&&doc.exists&&doc.data()._instanceId===INSTANCE_ID)}, doc.exists?lfdaResumen(doc.data()):{})); }catch(e){}
         if(!desdeCache) firestoreUltimaRecepcion = Date.now();
         actualizarIndicadorSync(desdeCache ? 'local' : 'online');
         try{ if(doc.exists && doc.data()._ts && doc.data()._ts.toMillis) window._lfdaUltTs = doc.data()._ts.toMillis(); }catch(e){}
@@ -2629,6 +2655,7 @@ function aplicarEstadoRemoto(data){
       if(eraPrimerDato){ try{ const raw = localStorage.getItem(LS_KEY); if(raw) pendienteLocal = JSON.parse(raw); }catch(e){} }
     }
     firestoreDatosCargados = true;
+    lfdaLog('aplico-nube', {pendienteLocal:!!pendienteLocal, local:lfdaResumen(pendienteLocal||state), nube:lfdaResumen(data)});
     // estado nuevo: viene como campos estructurados directos en el documento,
     // no como un string único — armamos el objeto state a partir de esos campos.
     const remoto = {
@@ -2670,6 +2697,7 @@ function aplicarEstadoRemoto(data){
     let fusionado = false;
     if(pendienteLocal){ try{ fusionado = fusionarPendienteLocal(pendienteLocal, state); }catch(e){ console.error('Error fusionando cambios locales pendientes', e); } }
     try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){ console.error('No se pudo guardar el caché local (localStorage lleno)', e); }
+    if(pendienteLocal) lfdaLog('fusion', {fusionado, resultado:lfdaResumen(state)});
     if(fusionado && !ES_VENTANA_TV){ window.avOmitirChequeoDias = false; setTimeout(()=>subirEstadoAFirestore(), 50); }
     // si la pantalla de login sigue visible (todavía no entró nadie), destrabamos
     // el cartel de "Sincronizando…" y mostramos la lista ya con los datos al día
@@ -2738,6 +2766,7 @@ function subirEstadoAFirestore(){
           const diasLocal = Object.keys(state.dias||{}).length;
           if(diasRemoto > diasLocal && !omitirEsteChequeo){
             bloquear = true;
+            lfdaLog('subida-BLOQUEADA', {nubeDias:diasRemoto, localDias:diasLocal});
             console.warn(`Subida bloqueada: la nube tiene ${diasRemoto} días confirmados y la copia local solo ${diasLocal}. Autocorrigiendo con la versión de la nube.`);
             actualizarIndicadorSync('online');
             toast('⚠ Tu copia estaba desactualizada (menos historial que la nube) — se corrigió sola con la versión más reciente', true);
@@ -2790,6 +2819,7 @@ function subirEstadoAFirestore(){
         }
       }catch(e){ console.warn('No se pudo comparar el día en curso con la nube', e); }
 
+      lfdaLog('subiendo', lfdaResumen(state));
       firestoreUltimoGuardadoLocal = Date.now();
       firestoreDb.collection(FIRESTORE_COLLECTION).doc(FIRESTORE_DOC_ID).set({
         objetivoMinDefault: state.objetivoMinDefault,
@@ -2817,9 +2847,11 @@ function subirEstadoAFirestore(){
         _ts: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true }).then(()=>{
         try{ localStorage.removeItem('lfda_cambios_sin_subir'); }catch(e){}
+        lfdaLog('subida-OK');
         actualizarIndicadorSync('online');
         window.avGuardadosPendientes = Math.max((window.avGuardadosPendientes||1)-1, 0);
       }).catch(e=>{
+        lfdaLog('subida-ERROR', {msg:String(e&&e.message||e).slice(0,120)});
         console.error('Error subiendo a Firestore', e);
         actualizarIndicadorSync('local');
         window.avGuardadosPendientes = Math.max((window.avGuardadosPendientes||1)-1, 0);
@@ -3511,6 +3543,7 @@ function saveState(){
   // después de recargar) recibe datos más viejos de la nube, usa esta marca para NO tirar
   // lo que todavía no se había subido.
   if(!ES_VENTANA_TV){ try{ localStorage.setItem('lfda_cambios_sin_subir', String(Date.now())); }catch(e){} }
+  lfdaLog('guardar', lfdaResumen(state));
   subirEstadoAFirestore();
 }
 function hayCambiosSinSubir(){ try{ return !!localStorage.getItem('lfda_cambios_sin_subir'); }catch(e){ return false; } }
@@ -9460,16 +9493,30 @@ function renderFeriadosConfig(){
 }
 document.getElementById('btnAgregarFeriado').addEventListener('click', ()=>{
   const fecha = document.getElementById('feriadoNuevaFecha').value;
+  const hasta = (document.getElementById('feriadoNuevaHasta')||{}).value || '';
   const motivo = document.getElementById('feriadoNuevoMotivo').value.trim();
   if(!fecha){ toast('Elegí una fecha', true); return; }
+  if(hasta && hasta < fecha){ toast('La fecha "Hasta" no puede ser anterior a la primera', true); return; }
   if(!state.avanceFeriados) state.avanceFeriados = [];
-  if(state.avanceFeriados.some(f=>f.fecha===fecha)){ toast('Esa fecha ya está cargada', true); return; }
-  state.avanceFeriados.push({fecha, motivo});
+  // un solo día, o un rango completo (vacaciones de planta): se carga día por día
+  const fechas = [];
+  const fin = hasta || fecha;
+  const cur = new Date(fecha+'T12:00:00'), tope = new Date(fin+'T12:00:00');
+  while(cur <= tope && fechas.length < 400){
+    fechas.push(cur.getFullYear()+'-'+String(cur.getMonth()+1).padStart(2,'0')+'-'+String(cur.getDate()).padStart(2,'0'));
+    cur.setDate(cur.getDate()+1);
+  }
+  let nuevos = 0;
+  fechas.forEach(f=>{
+    if(!state.avanceFeriados.some(x=>x.fecha===f)){ state.avanceFeriados.push({fecha:f, motivo}); nuevos++; }
+  });
+  if(!nuevos){ toast('Esas fechas ya están cargadas', true); return; }
   saveState();
   document.getElementById('feriadoNuevaFecha').value = '';
+  if(document.getElementById('feriadoNuevaHasta')) document.getElementById('feriadoNuevaHasta').value = '';
   document.getElementById('feriadoNuevoMotivo').value = '';
   renderFeriadosConfig();
-  toast('Feriado agregado');
+  toast(nuevos===1 ? 'Feriado agregado' : nuevos+' días agregados');
 });
 
 function renderPersonalConfig(){
@@ -9633,6 +9680,12 @@ document.getElementById('btnExportarPulmones').addEventListener('click', ()=>{
 
 // genera un respaldo con el estado de ESTE momento (sin esperar a las condiciones automáticas)
 // y lo descarga directo, para cuando se necesita la última versión sí o sí actualizada.
+(function(){
+  const vista = ()=>{ try{ return JSON.parse(localStorage.getItem('lfda_log_sync')||'[]').map(x=>JSON.stringify(x)).join('\n') || '(vacío)'; }catch(e){ return '(sin registro)'; } };
+  const b1 = document.getElementById('btnVerLogSync'), b2 = document.getElementById('btnCopiarLogSync'), pre = document.getElementById('logSyncVista');
+  if(b1) b1.addEventListener('click', ()=>{ pre.textContent = vista(); pre.style.display = pre.style.display==='none' ? '' : 'none'; });
+  if(b2) b2.addEventListener('click', ()=>{ const t = vista(); (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(()=>toast('Registro copiado'), ()=>{ pre.textContent=t; pre.style.display=''; toast('Seleccioná y copiá el texto de abajo'); }); });
+})();
 document.getElementById('btnRespaldoActualAhora').addEventListener('click', ()=>{
   const seGuardo = guardarRespaldoLocal(true);
   if(!seGuardo){
