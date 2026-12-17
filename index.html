@@ -2785,7 +2785,20 @@ function subirEstadoAFirestore(){
           // recién tipeó/pegó hoy. Si lo local tiene más avanzado el día de hoy que lo que
           // trae la nube, lo conservamos y lo volvemos a subir después de adoptar el resto.
           const actualLocalPrevio = state.actual;
+          // los ajustes cargados a mano (feriados, vacaciones, días hábiles) no son "días confirmados":
+          // si estaban sin subir, se conservan y se vuelven a subir después de adoptar la nube
+          const cfgLocalPrevio = hayCambiosSinSubir() ? {
+            feriados: JSON.parse(JSON.stringify(state.avanceFeriados||[])),
+            diasHabiles: JSON.parse(JSON.stringify(state.avanceDiasHabiles||{}))
+          } : null;
           aplicarEstadoRemoto(dataRemota);
+          if(cfgLocalPrevio){
+            state.avanceFeriados = cfgLocalPrevio.feriados;
+            state.avanceDiasHabiles = cfgLocalPrevio.diasHabiles;
+            try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){}
+            lfdaLog('config-local-conservada', {feriados:cfgLocalPrevio.feriados.length});
+            setTimeout(()=>{ try{ subirEstadoAFirestore(); }catch(e){} }, 80);
+          }
           if(actualLocalPrevio && state.actual && actualLocalPrevio.fecha===state.actual.fecha){
             // antes esto solo miraba si un campo EXISTÍA (con vs. sin) -- si los dos lados
             // ya tenían un "resultado" calculado (uno fresco recién hecho, otro viejo de
